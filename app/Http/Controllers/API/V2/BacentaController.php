@@ -6,6 +6,7 @@ use App\Http\Controllers\API\BaseController as BaseController;
 use App\Models\Bacenta;
 use App\Models\Member;
 use App\Models\Service;
+use App\Models\Zone;
 use Illuminate\Http\Request;
 
 class BacentaController extends BaseController
@@ -66,20 +67,29 @@ class BacentaController extends BaseController
             'name' => 'sometimes|required|string|max:255',
             'leader_id' => 'sometimes|nullable|exists:users,id',
             'region_id' => 'sometimes|exists:regions,id',
+            'zone_id' => 'sometimes|nullable|exists:zones,id',
         ]);
 
-        $previousRegionId = $bacenta->region_id;
-        $bacenta->update(request()->only(['name', 'leader_id', 'region_id']));
+        $previous = [(int) $bacenta->region_id, (int) $bacenta->zone_id];
+        $bacenta->fill($request->only(['name', 'leader_id', 'region_id', 'zone_id']));
 
-        // Members and services carry denormalized region/stream copies; keep
-        // them in step when the bacenta moves so leads' lists stay accurate.
-        if ((int) $previousRegionId !== (int) $bacenta->region_id) {
-            $hierarchy = [
-                'region_id' => $bacenta->region_id,
-                'stream_id' => $bacenta->load('region')->region?->stream_id,
-            ];
-            Member::where('bacenta_id', $bacenta->id)->update($hierarchy);
-            Service::where('bacenta_id', $bacenta->id)->update($hierarchy);
+        // A bacenta's region is the source of truth for every scoped read; its
+        // zone must sit inside that region.
+        if ($bacenta->zone_id) {
+            $zoneRegionId = (int) Zone::find($bacenta->zone_id)?->region_id;
+            if ($zoneRegionId !== (int) $bacenta->region_id) {
+                if ($request->has('zone_id')) {
+                    return $this->sendError('That zone is in a different region.', ['zone_id' => ['The zone must be in the bacenta\'s region.']], 422);
+                }
+                // Moved to another region: the old zone no longer applies.
+                $bacenta->zone_id = null;
+            }
+        }
+
+        $bacenta->save();
+
+        if ($previous !== [(int) $bacenta->region_id, (int) $bacenta->zone_id]) {
+            $bacenta->syncHierarchyCopies();
         }
 
         return $this->sendResponse($bacenta, 'Bacenta updated successfully.');
@@ -92,7 +102,13 @@ class BacentaController extends BaseController
             'name' => 'required|string|max:255',
             'leader_id' => 'required|exists:users,id',
             'region_id' => 'required|exists:regions,id',
+            'zone_id' => 'nullable|exists:zones,id',
         ]);
+
+        if ($request->filled('zone_id')
+            && (int) Zone::find($request->zone_id)->region_id !== (int) $request->region_id) {
+            return $this->sendError('That zone is in a different region.', ['zone_id' => ['The zone must be in the bacenta\'s region.']], 422);
+        }
 
         $bacenta = Bacenta::create($request->only(['name', 'leader_id', 'zone_id', 'region_id']));
 

@@ -5,6 +5,8 @@ namespace App\Http\Controllers\API\V2;
 use App\Http\Controllers\API\BaseController as BaseController;
 use Illuminate\Support\Facades\Auth;
 use App\Models\Zone;
+use App\Models\Bacenta;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Http\Request;
 use App\Models\User;
 
@@ -91,7 +93,20 @@ class ZoneController extends BaseController
             'stream_id' => 'sometimes|required|exists:streams,id',
         ]);
 
-        $zone->update($request->only(['name', 'leader_id', 'region_id', 'stream_id']));
+        $previousRegionId = (int) $zone->region_id;
+
+        DB::transaction(function () use ($zone, $request, $previousRegionId) {
+            $zone->update($request->only(['name', 'leader_id', 'region_id', 'stream_id']));
+
+            // Moving a zone moves its bacentas (and their members and
+            // services) with it, so bacenta and zone never disagree on region.
+            if ((int) $zone->region_id !== $previousRegionId) {
+                Bacenta::where('zone_id', $zone->id)->get()->each(function (Bacenta $bacenta) use ($zone) {
+                    $bacenta->update(['region_id' => $zone->region_id]);
+                    $bacenta->syncHierarchyCopies();
+                });
+            }
+        });
 
         return $this->sendResponse($zone, 'Zone updated successfully.');
     }
